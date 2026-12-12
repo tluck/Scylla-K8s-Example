@@ -776,8 +776,10 @@ ${prometheusStorage}
   web:
     pageTitle: "ScyllaDB Prometheus"
 # [selectors]
-  # serviceMonitorNamespaceSelector:
-  #   any: true
+  # {} = all namespaces (unset = only this namespace): picks up the scylla-manager ServiceMonitor
+  # in scyllaManagerNamespace and, for multi-DC, the other DC's ServiceMonitors and rules -
+  # the label selectors below still limit it to Scylla monitoring objects
+  serviceMonitorNamespaceSelector: {}
   serviceMonitorSelector:
     matchExpressions:
       - key: scylla-operator.scylladb.com/scylladbmonitoring-name
@@ -785,8 +787,7 @@ ${prometheusStorage}
         values: ["${clusterName}", "scylla1", "scylla2"]
     # matchLabels:
     #   scylla-operator.scylladb.com/scylladbmonitoring-name: "${clusterName}"
-  # rulesNamespaceSelector:
-  #   any: true
+  ruleNamespaceSelector: {}
   ruleSelector:
     matchExpressions:
       - key: scylla-operator.scylladb.com/scylladbmonitoring-name
@@ -882,22 +883,6 @@ kubectl -n ${clusterNamespace} wait scylladbmonitoring/${clusterName} --for=cond
 username=$( kubectl -n ${clusterNamespace} get secret/${clusterName}-grafana-admin-credentials --template '{{ index .data "username" }}' | base64 -d )
 password=$( kubectl -n ${clusterNamespace} get secret/${clusterName}-grafana-admin-credentials --template '{{ index .data "password" }}' | base64 -d )
 printf  "\nGrafana credentials: \n\tUsername: ${username} \n\tPassword: ${password} \n\n"
-
-#  wait for the prometheus deployment to be ready
-kubectl -n ${clusterNamespace} patch prometheus prometheus --type='json' -p='[
-  {
-    "op": "add",
-    "path": "/spec/ruleNamespaceSelector",
-    "value": {}
-  },
-  {
-    "op": "add",
-    "path": "/spec/serviceMonitorNamespaceSelector",
-    "value": {}
-  }
-]'
-
-kubectl -n ${clusterNamespace} rollout restart statefulset prometheus-prometheus
 
 # Install Scylla Manager
 printf "\n%s\n" '------------------------------------------------------------------------------------------------------------------------'

@@ -91,8 +91,6 @@ fi
 printf "\n%s\n" '------------------------------------------------------------------------------------------------------------------------'
 printf "Installing the prometheus-operator via Helm\n"
 # Install Prometheus Operator
-status=$(helm status monitoring --namespace ${scyllaMonitoringNamespace} 2>&1) || true  # exits 1 when release absent — handled below
-if [[ ${status} == *"not found"* ]]; then
 # kubectl apply --force-conflicts --server-side -f https://raw.githubusercontent.com/prometheus-operator/prometheus-operator/main/example/prometheus-operator-crd/monitoring.coreos.com_alertmanagerconfigs.yaml
 # kubectl apply --force-conflicts --server-side -f https://raw.githubusercontent.com/prometheus-operator/prometheus-operator/main/example/prometheus-operator-crd/monitoring.coreos.com_alertmanagers.yaml
 # kubectl apply --force-conflicts --server-side -f https://raw.githubusercontent.com/prometheus-operator/prometheus-operator/main/example/prometheus-operator-crd/monitoring.coreos.com_podmonitors.yaml
@@ -103,27 +101,59 @@ if [[ ${status} == *"not found"* ]]; then
 # kubectl apply --force-conflicts --server-side -f https://raw.githubusercontent.com/prometheus-operator/prometheus-operator/main/example/prometheus-operator-crd/monitoring.coreos.com_scrapeconfigs.yaml
 # kubectl apply --force-conflicts --server-side -f https://raw.githubusercontent.com/prometheus-operator/prometheus-operator/main/example/prometheus-operator-crd/monitoring.coreos.com_servicemonitors.yaml
 # kubectl apply --force-conflicts --server-side -f https://raw.githubusercontent.com/prometheus-operator/prometheus-operator/main/example/prometheus-operator-crd/monitoring.coreos.com_thanosrulers.yaml
-helm install monitoring prometheus-community/kube-prometheus-stack \
+# Only the operator + CRDs are needed for Scylla: deployScylla.bash creates the Scylla Prometheus CR,
+# and the ScyllaDBMonitoring CR owns Grafana. The chart's Grafana, Alertmanager and default alert rules
+# are always off. lensMetrics (init.conf) adds the chart's own Prometheus, kube-state-metrics,
+# node-exporter and kubelet/apiserver/coredns ServiceMonitors - the data Lens's metrics need.
+# upgrade --install, so changing lensMetrics and re-running applies it to an existing release.
+# The CRDs come from the chart's crds/ folder: Helm installs them once and never upgrades or deletes them
+# (crds.upgradeJob below handles the upgrades; nothing deletes them except setupK8s.bash -x).
+promStackArgs=(
+  --set crds.enabled=true
+  # a pre-install/pre-upgrade hook Job server-side-applies this chart version's CRDs, so raising
+  # kubePrometheusStackVersion also upgrades them (Helm itself never updates crds/ folder CRDs)
+  --set crds.upgradeJob.enabled=true
+  --set alertmanager.enabled=false
+  --set grafana.enabled=false
+  --set defaultRules.create=false
+  --set prometheusOperator.serviceMonitor.selfMonitor=false
+  --set "prometheusOperator.nodeSelector.scylla\.scylladb\.com/node-type=${nodeSelector0}"
+)
+if [[ ${lensMetrics} == true ]]; then
+  printf "lensMetrics=true: also deploying Prometheus, kube-state-metrics and node-exporter for Lens\n"
+  promStackArgs+=(
+    --set prometheus.enabled=true
+    --set kubeStateMetrics.enabled=true
+    --set nodeExporter.enabled=true
+    --set kubernetesServiceMonitors.enabled=true
+    # control-plane targets Lens does not use (and managed clusters do not expose)
+    --set kubeEtcd.enabled=false
+    --set kubeControllerManager.enabled=false
+    --set kubeScheduler.enabled=false
+    --set kubeProxy.enabled=false
+    --set "prometheus.prometheusSpec.nodeSelector.scylla\.scylladb\.com/node-type=${nodeSelector0}"
+    --set "kube-state-metrics.nodeSelector.scylla\.scylladb\.com/node-type=${nodeSelector0}"
+    # node-exporter stays unpinned: Lens shows node metrics for every node it runs on
+  )
+else
+  promStackArgs+=(
+    --set prometheus.enabled=false
+    --set kubeStateMetrics.enabled=false
+    --set nodeExporter.enabled=false
+    --set kubernetesServiceMonitors.enabled=false
+  )
+fi
+if ! helm upgrade --install monitoring prometheus-community/kube-prometheus-stack \
   ${kubePrometheusStackVersion:+--version ${kubePrometheusStackVersion}} \
   --create-namespace \
   --namespace ${scyllaMonitoringNamespace} \
-  --set crds.enabled=true \
-  --set "prometheus.prometheusSpec.nodeSelector.scylla\.scylladb\.com/node-type=${nodeSelector0}" \
-  --set "alertmanager.alertmanagerSpec.nodeSelector.scylla\.scylladb\.com/node-type=${nodeSelector0}" \
-  --set "grafana.nodeSelector.scylla\.scylladb\.com/node-type=${nodeSelector0}" \
-  --set "kube-state-metrics.nodeSelector.scylla\.scylladb\.com/node-type=${nodeSelector0}" \
-  --set "prometheus-node-exporter.nodeSelector.scylla\.scylladb\.com/node-type=${nodeSelector0}" \
-  --set "prometheusOperator.nodeSelector.scylla\.scylladb\.com/node-type=${nodeSelector0}"
-sleep 5
-# kubectl -n ${scyllaMonitoringNamespace} wait deployment/monitoring-kube-prometheus-operator --for=condition=Available=True --timeout=90s
-printf "Deleting the default Grafana deployment created by the Prometheus Operator\n" 
-kubectl -n ${scyllaMonitoringNamespace} delete deployment/monitoring-grafana
-if [ $? -ne 0 ]; then
-  printf "%s\n" "* * * Error - Launching Prometheus Operator"
+  "${promStackArgs[@]}"; then
+  printf "%s\n" "* * * Error - Installing kube-prometheus-stack"
   exit 1
 fi
-else
-  printf "✓ Prometheus Operator is already installed\n"
+if ! kubectl -n ${scyllaMonitoringNamespace} wait deployment/monitoring-kube-prometheus-operator --for=condition=Available=True --timeout=180s; then
+  printf "%s\n" "* * * Error - Launching Prometheus Operator"
+  exit 1
 fi
 printf "\n%s\n" '------------------------------------------------------------------------------------------------------------------------'
 if [[ ${helmEnabled} == true ]]; then
