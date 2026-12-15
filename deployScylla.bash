@@ -858,9 +858,23 @@ if [[ ${storageIndex} =~ ^[0-9]+$ ]]; then
 else
   printf "* * * Warning: no grafana-storage volume in the Grafana deployment - leaving its size limit alone\n" >&2
 fi
+# The operator's gzip init container starts with a plain mkdir in an emptyDir, which outlives a node (or
+# Docker Desktop) restart: it then fails with "File exists" and crash-loops until the pod is deleted.
+# Empty the volume first so the init container can run again in the same pod.
+initCleanup='rm -rf /var/run/decompressed-configmaps/*'
+initPatch=$(kubectl -n ${clusterNamespace} get deployment ${clusterName}-grafana -o json \
+  | jq -r --arg cleanup "${initCleanup}" '.spec.template.spec.initContainers[0]
+      | select(.name == "gzip" and (.args | length) == 1)
+      | .args[0] as $script
+      | (if ($script | startswith($cleanup)) then $script else $cleanup + "\n" + $script end) as $new
+      | [{op: "test", path: "/spec/template/spec/initContainers/0/name", value: "gzip"},
+         {op: "replace", path: "/spec/template/spec/initContainers/0/args/0", value: $new}]
+      | map(tojson) | join(",") + ","')
+[[ -n ${initPatch} ]] || printf "* * * Warning: unexpected Grafana init container - leaving its script alone\n" >&2
 patchOut=$(kubectl -n ${clusterNamespace} patch deployment ${clusterName}-grafana --type='json' \
   -p="[
   ${storagePatch}
+  ${initPatch}
   {
     \"op\": \"replace\",
     \"path\": \"/spec/template/spec/initContainers/0/volumeMounts\",
