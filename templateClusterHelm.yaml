@@ -5,7 +5,7 @@ nameOverride: ""
 # CR name = clusterName (otherwise the chart derives it from the release name)
 fullnameOverride: CLUSTERNAME
 scyllaImage:
-  repository: docker.io/scylladb/scylla
+  repository: DBREPOSITORY
   tag: DBVERSION # 2026.2.1
 agentImage:
   repository: docker.io/scylladb/scylla-manager-agent

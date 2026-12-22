@@ -205,18 +205,19 @@ kubectl -n scylla-operator rollout status --timeout=90s deployment/scylla-operat
 
 sleep 5
 # update the scylla-operator config
+utilsRepository=${dbRepository:-docker.io/scylladb/scylla}
 utilsImage=${dbVersion}
-[[ ${cloudProvider} == "eks" ]] && utilsImage="2025.1.9" # because of the EKS image bug
+[[ ${cloudProvider} == "eks" ]] && utilsRepository="docker.io/scylladb/scylla" && utilsImage="2025.1.9" # because of the EKS image bug
 
 # the 2025.2.x and 2025.3.x images have a bug that prevents the scylla-operator from working properly
-printf "Updating the ScyllaOperatorConfig with UtilsImage dbVersion=${utilsImage}\n"
+printf "Updating the ScyllaOperatorConfig with UtilsImage ${utilsRepository}:${utilsImage}\n"
 kubectl apply --server-side --force-conflicts -f=- <<EOF # ScyllaOperatorConfig.yaml
 apiVersion: scylla.scylladb.com/v1alpha1
 kind: ScyllaOperatorConfig
 metadata:
   name: cluster
 spec:
-  scyllaUtilsImage: docker.io/scylladb/scylla:${utilsImage}
+  scyllaUtilsImage: ${utilsRepository}:${utilsImage}
 EOF
 
 # Install the storageclass scylladb-local-xfs

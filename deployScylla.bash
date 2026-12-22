@@ -11,6 +11,7 @@ if [[ ! -e init.conf ]]; then
   exit 1
 else
   source init.conf || { printf "* * * Error: sourcing init.conf\n" >&2; exit 1; }
+  dbRepository=${dbRepository:-docker.io/scylladb/scylla}  # older init.conf files have no dbRepository
 fi
 
 options=${1:-""}
@@ -95,7 +96,7 @@ if ! kubectl get sc -o name | grep -q xfs; then
 fi
 
 printf "\n%s\n" '------------------------------------------------------------------------------------------------------------------------'
-printf "Installing the Scylla Cluster using version ${dbVersion}\n"
+printf "Installing the Scylla Cluster using ${dbRepository}:${dbVersion}\n"
 printf "Cluster namespace: ${clusterNamespace}, name: ${clusterName}, datacenter: ${dataCenterName}\n"
 
 [[ $( kubectl get ns ${clusterNamespace} 2>/dev/null ) ]] || kubectl create ns ${clusterNamespace}
@@ -333,25 +334,35 @@ spec:
 EOF
 fi # end of customCerts
 
-if [[ ${mTLS} == true ]] ; then
+# scylla.yaml toggles ("" = line active, "# " = commented out). enableAuth turns authentication/authorization
+# on; mTLS picks certificate auth instead of username/password and needs enableTLS.
+if [[ ${enableAuth} != true ]]; then
+  auth="# "
+  passAuth="# "
+  certAuth="# "
+  [[ ${mTLS} == true ]] && printf "WARNING: mTLS=true requires enableAuth=true - mTLS certificate auth is not configured\n"
+  printf "Authentication is disabled\n"
+elif [[ ${mTLS} == true ]] ; then
+  auth=""
   passAuth="# "
   certAuth=""
   printf "Authentication is enabled - Using mTLS certificate authentication for Scylla\n"
+  [[ ${enableTLS} == true ]] || printf "WARNING: mTLS=true requires enableTLS=true - client certificates cannot be checked without TLS\n"
 else
+  auth=""
   passAuth=""
   certAuth="# "
   printf "Authentication is enabled - Using username/password authentication for Scylla\n"
-fi 
+fi
 [[ ${enableAlternator} == true ]] && alt=""|| alt="#ALT "; 
 # create a configMap to define Scylla options
 kubectl -n ${clusterNamespace} delete configmap ${clusterName}-config > /dev/null 2>&1 || true
 [[ ${gcs} == "" ]] && CTorG=""|| CTorG="#CTorG "
 # Encryption at Rest (local key, no cloud KMS). Generate the key once, reuse it thereafter, and mount it into
-# every Scylla pod via the ${clusterName}-encryption-key secret. Uses the custom configMap path, so it needs
-# enableAuth=true (same coupling as enableTLS).
+# every Scylla pod via the ${clusterName}-encryption-key secret; the scylla.yaml settings are in the configMap below.
 ear="#EAR "
 if [[ ${encryptionAtRest} == true ]]; then
-  if [[ ${enableAuth} == true ]]; then
+  {
     ear=""
     CTorG=""   # ensure the racks' volumes:/volumeMounts: parents render for the key mount
     earKeyFile="encryption_keys/system_key"
@@ -374,14 +385,13 @@ if [[ ${encryptionAtRest} == true ]]; then
     fi
     kubectl -n ${clusterNamespace} delete secret ${clusterName}-encryption-key > /dev/null 2>&1 || true
     kubectl -n ${clusterNamespace} create secret generic ${clusterName}-encryption-key --from-file=system_key=${earKeyFile}
-  else
-    printf "WARNING: encryptionAtRest=true requires enableAuth=true - skipping encryption at rest\n"
-  fi
+  }
 fi
 certs="#CERTS "
-# generate the configMap only if auth is enabled (both kubectl and Helm paths mount it via scyllaConfig)
-if [[ ${enableAuth} == true ]]; then
-  printf "Creating a configMap to define the basic Scylla config properties\n"
+# always generate the configMap (both kubectl and Helm paths mount it via scyllaConfig); the feature flags in
+# init.conf decide which scylla.yaml lines are active
+{
+  printf "Creating a configMap to define the Scylla config properties (scylla.yaml)\n"
   if [[ ${enableTLS} == true ]]; then
     certs=""
     CTorG=""
@@ -401,6 +411,34 @@ if [[ ${enableAuth} == true ]]; then
     rf_rack_valid_keyspaces=${rf_rack_valid_keyspaces:-true}
     fi
   [[ "$(printf '%s\n' "2026.2" "${dbVersion}" | sort -V | head -n1)" == "2026.2" ]] && feature_2026_2="" || feature_2026_2="# "
+  # experimental logstor (kvlogstor in init.conf) - needs a build that has it, e.g. a scylladb-releng 2027.1 dev tag
+  [[ ${kvlogstor:-false} == true ]] && logstor="" || logstor="# "
+  # logstor_disk_size_in_mb is per shard: use logstorDiskSizeMb if set, otherwise size it from the expected data set
+  # (record_bytes = key + value + 180 + 40*columns; keys_per_shard = keys*RF/(nodes*shards); / utilization / 1 MiB)
+  logstorNodes=$(( ${members:-1} * 3 ))
+  logstorSizeSource="fixed via logstorDiskSizeMb"
+  if [[ -z ${logstorDiskSizeMb:-} ]]; then
+    logstorSizeSource=$(printf "%s keys, %s+%s bytes, %s column(s), RF=%s, %s nodes x %s shards, utilization %s" \
+      "${logstorKeys:-1000000}" "${logstorKeyBytes:-4}" "${logstorValueBytes:-1024}" "${logstorColumns:-1}" \
+      "${logstorRF:-3}" "${logstorNodes}" "${logstorShardsPerNode:-${dbCpuLimit:-1}}" "${logstorTargetUtilization:-0.7}")
+    logstorDiskSizeMb=$(awk -v k="${logstorKeys:-1000000}" -v kb="${logstorKeyBytes:-4}" -v vb="${logstorValueBytes:-1024}" \
+      -v c="${logstorColumns:-1}" -v rf="${logstorRF:-3}" -v n="${logstorNodes}" -v s="${logstorShardsPerNode:-${dbCpuLimit:-1}}" \
+      -v u="${logstorTargetUtilization:-0.7}" 'BEGIN {
+        mb = (k * rf / (n * s)) * (kb + vb + 180 + 40 * c) / u / 1048576
+        printf "%d\n", (mb == int(mb)) ? mb : int(mb) + 1 }')
+  fi
+  if [[ ${kvlogstor:-false} == true ]]; then
+    printf "logstor: %s MB per shard (%s)\n" "${logstorDiskSizeMb}" "${logstorSizeSource}"
+    # warn when logstor alone would not fit in the per-node data volume (dbCapacity, e.g. 100Gi)
+    logstorNodeMb=$(( logstorDiskSizeMb * ${logstorShardsPerNode:-${dbCpuLimit:-1}} ))
+    dbCapacityMb=$(awk -v c="${dbCapacity}" 'BEGIN { n = c + 0; u = substr(c, length(n "") + 1)
+      f = (u == "Ti") ? 1048576 : (u == "Gi") ? 1024 : (u == "Mi") ? 1 : (u == "T") ? 953674 : (u == "G") ? 953.7 : (u == "M") ? 0.9537 : 0
+      printf "%d\n", n * f }')
+    if [[ ${dbCapacityMb} -gt 0 && ${logstorNodeMb} -gt ${dbCapacityMb} ]]; then
+      printf "WARNING: logstor needs %s MB per node (%s MB x %s shards) but dbCapacity is %s (%s MB)\n" \
+        "${logstorNodeMb}" "${logstorDiskSizeMb}" "${logstorShardsPerNode:-${dbCpuLimit:-1}}" "${dbCapacity}" "${dbCapacityMb}"
+    fi
+  fi
     
   # Superuser name/password for the config map. Single-quote the default salted password
   # assignment below so the '$' chars in the SHA-512 crypt hash ($6$...) are NOT expanded by
@@ -420,12 +458,14 @@ metadata:
   name: ${clusterName}-config
 data:
   scylla.yaml: |
+    ${logstor}experimental_features: ["logstor"]
+    ${logstor}logstor_disk_size_in_mb: ${logstorDiskSizeMb}
     api_address: 0.0.0.0
-    authorizer: CassandraAuthorizer
+    ${auth}authorizer: CassandraAuthorizer
     ${passAuth}authenticator: PasswordAuthenticator
     # starting with 2026.2 the superuser is not preset/hardcoded/default (set via authSuperuserName/authSuperuserSaltedPassword in init.conf; the pw is a SHA-512 crypt hash)
-    ${feature_2026_2}auth_superuser_name: '${authSuperuserName}'
-    ${feature_2026_2}auth_superuser_salted_password: '${authSuperuserSaltedPassword}'
+    ${auth}${feature_2026_2}auth_superuser_name: '${authSuperuserName}'
+    ${auth}${feature_2026_2}auth_superuser_salted_password: '${authSuperuserSaltedPassword}'
     # uncomment to disable non-TLS ports
     # ${certAuth}native_transport_port: 9142
     # ${certAuth}native_shard_aware_transport_port: 19142
@@ -460,7 +500,7 @@ data:
     # Cert options
     ${certs}client_encryption_options:
       ${certs}enabled: ${enableTLS}
-      ${certAuth}require_client_auth: true
+      ${certs}${certAuth}require_client_auth: true
       ${certs}optional: false
       ${certs}# priority_string: "SECURE128:-VERS-ALL:+VERS-TLS1.3"
       ${certs}${cust_certs}certificate: /var/run/secrets/${clusterName}-server-certs/tls.crt
@@ -492,8 +532,7 @@ data:
     ${ear}  key_provider: LocalFileSystemKeyProviderFactory
     ${ear}  secret_key_file: /etc/scylla/encryption_keys/system_key
 EOF
-
-fi # end of enableAuth == true
+}
 
 if [[ ${helmEnabled} == true ]]; then
   printf "Creating the ScyllaCluster resource via Helm\n"
@@ -508,6 +547,7 @@ yaml=${clusterNamespace}-${clusterName}.ScyllaCluster.yaml
 if ! cat ${templateFile} | sed \
     -e "s|NAMESPACE|${clusterNamespace}|g" \
     -e "s|CLUSTERNAME|${clusterName}|g" \
+    -e "s|DBREPOSITORY|${dbRepository}|g" \
     -e "s|DBVERSION|${dbVersion}|g" \
     -e "s|DEVMODE|${developerMode}|g" \
     -e "s|MEMBERS|${members}|g" \
@@ -546,7 +586,7 @@ if ! cat ${templateFile} | sed \
   printf "* * * Error: could not render %s for platform %s\n" "${yaml}" "${cloudProvider}" >&2
   exit 1
 fi
-if grep -Eq 'TOPOLOGYKEY|ZONE[123]|MEMBERS|NODESELECTOR' "${yaml}"; then
+if grep -Eq 'DBREPOSITORY|TOPOLOGYKEY|ZONE[123]|MEMBERS|NODESELECTOR' "${yaml}"; then
   printf "* * * Error: unresolved template token in %s\n" "${yaml}" >&2
   exit 1
 fi
@@ -942,6 +982,7 @@ kubectl -n ${scyllaManagerNamespace} delete configmap scylla-manager-config > /d
 yaml=${clusterNamespace}-${clusterName}.ScyllaManager.yaml
 if ! sed \
     -e "s|NAMESPACE|${scyllaManagerNamespace}|g" \
+    -e "s|DBREPOSITORY|${dbRepository}|g" \
     -e "s|DBVERSION|${dbVersion}|g" \
     -e "s|DEVMODE|${developerMode}|g" \
     -e "s|AGENTVERSION|${agentVersion}|g" \
@@ -963,7 +1004,7 @@ if ! sed \
   printf "* * * Error: could not render %s\n" "${yaml}" >&2
   exit 1
 fi
-if grep -Eq 'NAMESPACE|DBVERSION|DEVMODE|AGENTVERSION|DATACENTER|MANAGERVERSION|MANAGER(CPU|MEMORY|MEMBERS|DB)|STORAGECLASS|NODESELECTOR|CLUSTERNAME' "${yaml}"; then
+if grep -Eq 'NAMESPACE|DBREPOSITORY|DBVERSION|DEVMODE|AGENTVERSION|DATACENTER|MANAGERVERSION|MANAGER(CPU|MEMORY|MEMBERS|DB)|STORAGECLASS|NODESELECTOR|CLUSTERNAME' "${yaml}"; then
   printf "* * * Error: unresolved Manager template token in %s\n" "${yaml}" >&2
   exit 1
 fi

@@ -119,6 +119,12 @@ if [[ ${enableAlternator} == true ]]; then
   kubectl -n ${clusterNamespace} port-forward service/${clusterName}-client-headless  8043:8043 > /dev/null 2>&1 &
 fi
 
+# monitoring is not deployed with deployScylla.bash -c (or after -x): skip Grafana/Prometheus and the cert step
+if ! kubectl -n ${clusterNamespace} get secret/${clusterName}-grafana-admin-credentials > /dev/null 2>&1; then
+  printf "\nGrafana not deployed in %s - skipping Grafana/Prometheus port-forwards and certificate\n" "${clusterNamespace}"
+  exit 0
+fi
+
 username=$( kubectl -n ${clusterNamespace} get secret/${clusterName}-grafana-admin-credentials --template '{{ index .data "username" }}' | base64 -d )
 password=$( kubectl -n ${clusterNamespace} get secret/${clusterName}-grafana-admin-credentials --template '{{ index .data "password" }}' | base64 -d )
 printf  "\nGrafana credentials: \n\thttps://scylla-grafana:${localGrafanaPort} \n\tUsername: ${username} \n\tPassword: ${password} \n\n"
