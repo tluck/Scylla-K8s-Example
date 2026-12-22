@@ -7,6 +7,7 @@ import random
 import sys
 import argparse
 import os
+import base64
 from math import ceil
 from faker import Faker
 from multiprocessing import get_context, cpu_count
@@ -38,7 +39,13 @@ def parse_args():
     parser.add_argument('-o', '--offset', type=int, default=0, help='Offset for ID generation to avoid collisions across runs')
     parser.add_argument('--buckets', type=int, default=256, help='Number of partition buckets (id %% buckets). More buckets = less hotspot risk per partition.')
     parser.add_argument('--tablets', action=argparse.BooleanOptionalAction, default=True, help='Enable tablets on the keyspace (use --no-tablets to disable)')
-    return parser.parse_args()
+    parser.add_argument('--kv', action='store_true', help='Key-value table instead of the default schema: (pk int PRIMARY KEY, value text) on the default storage engine')
+    parser.add_argument('--logstor', action='store_true', help="Key-value table (implies --kv) WITH storage_engine = 'logstor' (needs kvlogstor=true on the cluster)")
+    parser.add_argument('--value_size', type=int, default=1024, help='Key-value value size in bytes (default 1024 = 1 KiB)')
+    opts = parser.parse_args()
+    if opts.logstor:
+        opts.kv = True
+    return opts
 
 def str_time_prop(start, end, fmt, prop):
     stime = time.mktime(time.strptime(start, fmt))
@@ -49,17 +56,26 @@ def str_time_prop(start, end, fmt, prop):
 def random_date(start, end, prop):
     return str_time_prop(start, end, DATE_FORMAT, prop)
 
-def create_schema(session, keyspace, table, tablets, compression, rf):
+def create_schema(session, keyspace, table, tablets, compression, rf, kv=False, logstor=False):
     create_ks = f"""
         CREATE KEYSPACE IF NOT EXISTS {keyspace}
         WITH replication = {{'class' : 'NetworkTopologyStrategy', 'replication_factor' : {rf}}}
         AND tablets = {{'enabled': {tablets} }};
     """
-    # Single table: bucket spreads partitions; id is unique clustering key
-    create_table = f"""CREATE TABLE IF NOT EXISTS {keyspace}.{table}
+    if kv:
+        # Key-value table: one partition per key; logstor tables use their own storage engine instead of sstables
+        options = "storage_engine = 'logstor'" if logstor else f"compression = {{ {compression} }}"
+        create_table = f"""CREATE TABLE IF NOT EXISTS {keyspace}.{table}
+        (pk int PRIMARY KEY, value text)
+        WITH {options}
+        ;"""
+    else:
+        # Single table: bucket spreads partitions; id is unique clustering key
+        create_table = f"""CREATE TABLE IF NOT EXISTS {keyspace}.{table}
         (bucket int, id int, ssn text, imei text, os text, phonenum text, balance float, pdate date, message text, PRIMARY KEY (bucket, id))
         WITH compression = {{ {compression} }}
         ;"""
+    logger.info(f"Creating table: {' '.join(create_table.split())}")
     session.execute(create_ks)
     session.execute(create_table)
 
@@ -88,6 +104,10 @@ def generate_row(fake, row_id, num_buckets):
     
     return (bucket, row_id, ssn, imei, os_name, phone, bal, dat, *message)
 
+def generate_kv_row(row_id, value_size):
+    # Random base64 text: cheap to generate and incompressible, so stored sizes are realistic
+    raw = random.randbytes(ceil(value_size * 3 / 4))
+    return (row_id, base64.b64encode(raw).decode('ascii')[:value_size])
 
 def chunked_ids(start_id, end_id, batch_size):
     i = start_id
@@ -119,6 +139,8 @@ def _worker_insert_range(
     batch_size,
     offset,
     num_buckets,
+    kv=False,
+    value_size=1024,
 ):
     # Per-process RNG
     _init_worker_rng(worker_index)
@@ -126,14 +148,20 @@ def _worker_insert_range(
     cluster, session = build_cluster_and_session(hosts, port, username, password, dc, local_only, rack)
     try:
         # Prepare statement per worker
-        cql = f"""INSERT INTO {keyspace}.{table} (bucket, id, ssn, imei, os, phonenum, balance, pdate, message) VALUES (?,?,?,?,?,?,?,?, ?)"""
+        if kv:
+            cql = f"""INSERT INTO {keyspace}.{table} (pk, value) VALUES (?, ?)"""
+        else:
+            cql = f"""INSERT INTO {keyspace}.{table} (bucket, id, ssn, imei, os, phonenum, balance, pdate, message) VALUES (?,?,?,?,?,?,?,?, ?)"""
         prepared = session.prepare(cql)
         prepared.consistency_level = getattr(ConsistencyLevel, consistency_level)
 
         total = 0
         total_failed = 0
         for (s_id, e_id) in chunked_ids(start_id, end_id, batch_size):
-            batch = [generate_row(fake, i + offset, num_buckets) for i in range(s_id, e_id + 1)]
+            if kv:
+                batch = [generate_kv_row(i + offset, value_size) for i in range(s_id, e_id + 1)]
+            else:
+                batch = [generate_row(fake, i + offset, num_buckets) for i in range(s_id, e_id + 1)]
             results = execute_concurrent_with_args(session, prepared, batch, concurrency=100)
 
             failed = sum(1 for (success, _) in results if not success)
@@ -172,11 +200,14 @@ def insert_data_parallel(
     workers,
     offset,
     num_buckets,
+    kv=False,
+    value_size=1024,
+    logstor=False,
 ):
     # One control session in parent to create schema (safe and simple)
     ctrl_cluster, ctrl_session = build_cluster_and_session(hosts, port, username, password, dc, local_only, rack)
     try:
-        create_schema(ctrl_session, keyspace, table, tablets, compression, rf)
+        create_schema(ctrl_session, keyspace, table, tablets, compression, rf, kv, logstor)
     finally:
         try:
             ctrl_session.shutdown()
@@ -193,7 +224,8 @@ def insert_data_parallel(
     span = ceil(row_count / procs)
 
     logger.info(
-        f"Starting {procs} workers, total rows={row_count}, buckets={num_buckets}, "
+        f"Starting {procs} workers, total rows={row_count}, "
+        f"{'kv value_size=' + str(value_size) if kv else 'buckets=' + str(num_buckets)}, "
         f"per-worker target≈{span}, batch_size={batch_size}"
     )
 
@@ -224,6 +256,8 @@ def insert_data_parallel(
                     batch_size=batch_size,
                     offset=offset,
                     num_buckets=num_buckets,
+                    kv=kv,
+                    value_size=value_size,
                 )
             ))
         pool.close()
@@ -254,6 +288,11 @@ def main():
     if opts.rf < 1:
         logger.error("--rf must be >= 1")
         sys.exit(1)
+    if opts.kv:
+        logger.info(f"Key-value table: value_size={opts.value_size} bytes, logstor={opts.logstor}")
+        if opts.value_size < 1:
+            logger.error("--value_size must be >= 1")
+            sys.exit(1)
     logger.info(f"Workers: {opts.workers or cpu_count()}")
     if opts.local_only:
         logger.info(f"Local-only mode forced: {opts.local_only}")
@@ -296,6 +335,9 @@ def main():
             workers=opts.workers,
             offset=opts.offset,
             num_buckets=opts.buckets,
+            kv=opts.kv,
+            value_size=opts.value_size,
+            logstor=opts.logstor,
         )
         elapsed = datetime.datetime.now() - start_time
         logger.info(f"Total insertion time: {elapsed}")
