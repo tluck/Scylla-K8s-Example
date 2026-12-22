@@ -140,7 +140,7 @@ metadata:
 spec:
   version: DBVERSION
   agentVersion: AGENTVERSION
-  repository: docker.io/scylladb/scylla
+  repository: DBREPOSITORY
   agentRepository: docker.io/scylladb/scylla-manager-agent
   developerMode: DEVMODE
   #DEV sysctls:

@@ -26,7 +26,7 @@ serviceAccount:
 scylla:
   developerMode: DEVMODE
   scyllaImage:
-    repository: docker.io/scylladb/scylla
+    repository: DBREPOSITORY
     tag: DBVERSION
   agentImage:
     repository: docker.io/scylladb/scylla-manager-agent
