@@ -21,6 +21,7 @@ parser.add_argument('--cl', dest="consistency_level", default="LOCAL_QUORUM", he
 parser.add_argument('--minutes', type=int, default=60, help='How long to run (minutes)')
 parser.add_argument('--interval', type=float, default=1.0, help='Delay between queries (seconds)')
 parser.add_argument('--buckets', type=int, default=256, help='Partition bucket count (must match loader: id %% buckets)',)
+parser.add_argument('--kv', action='store_true', help='Read a key-value table from loader.py --kv / --logstor: (pk int PRIMARY KEY, value text)')
 opts = parser.parse_args()
 
 password = opts.password
@@ -45,7 +46,10 @@ hosts, port, username = resolve_connection(opts, logger)
 logger.info(f"Using keyspace: {opts.keyspace}, table: {opts.table}")
 logger.info(f"Local DC: {opts.dc}")
 logger.info(f"Using consistency level: {opts.consistency_level}") 
-logger.info(f"Row count to query: {opts.row_count}, id offset: {id_offset}, buckets: {num_buckets}")
+if opts.kv:
+    logger.info(f"Key-value table: keys to query: {opts.row_count}, id offset: {id_offset}")
+else:
+    logger.info(f"Row count to query: {opts.row_count}, id offset: {id_offset}, buckets: {num_buckets}")
 
 class TableQueryRunner:
     def __init__(self, hosts, port, keyspace, table, username, password):
@@ -67,7 +71,10 @@ class TableQueryRunner:
             sys.exit(1)
 
     def prepare_queries(self):
-        q = f"SELECT * FROM {self.keyspace}.{self.table} WHERE bucket = ? AND id = ?"
+        if opts.kv:
+            q = f"SELECT pk, value FROM {self.keyspace}.{self.table} WHERE pk = ?"
+        else:
+            q = f"SELECT * FROM {self.keyspace}.{self.table} WHERE bucket = ? AND id = ?"
         try:
             prepared = self.session.prepare(q)
             prepared.consistency_level = getattr(ConsistencyLevel, consistency_level)
@@ -84,6 +91,8 @@ class TableQueryRunner:
 
         try:
             rid = id_offset + random.randint(1, row_count)
+            if opts.kv:
+                return self.execute_kv_query(rid)
             b = rid % num_buckets
             logger.info(f"Querying bucket={b} id={rid}")
 
@@ -105,6 +114,16 @@ class TableQueryRunner:
             self.error_count += 1
             logger.error(f"Query #{self.query_count + 1} failed: {e}")
             return False
+
+    def execute_kv_query(self, pk):
+        rows = list(self.session.execute(self.main_query, (pk,)))
+        self.query_count += 1
+        if rows:
+            value = rows[0].value
+            logger.info(f"Query #{self.query_count} pk={pk} -> value {len(value) if value is not None else 0} bytes: {(value or '')[:32]}...")
+        else:
+            logger.info(f"Query #{self.query_count} pk={pk} -> no row")
+        return True
 
     def run_for_duration(self, duration_minutes=10, query_interval_seconds=1):
         logger.info(f"Starting query runner for {duration_minutes} minutes...")
